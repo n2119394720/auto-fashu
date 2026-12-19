@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>时序红笺</title>
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <!-- SVG 图标库（零 CDN 依赖） -->
+  <svg style="display:none" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-logo" viewBox="0 0 24 24"><path d="M6 3 H14 L18 7 V21 H6 Z"/><path d="M14 3 V7 H18"/><path d="M9 11 H15 M9 14 H15 M9 17 H13"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 19.5 A2.5 2.5 0 0 1 6.5 17 H20" /><path d="M6.5 2 H20 V22 H6.5 A2.5 2.5 0 0 1 4 19.5 V4.5 A2.5 2.5 0 0 1 6.5 2 Z" /></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><path d="M17 21 V19 A4 4 0 0 0 13 15 H8 A4 4 0 0 0 4 19 V21" /><circle cx="9.5" cy="7.5" r="4" /><path d="M21 21 V19 A4 4 0 0 0 19 15.2" /><path d="M16.2 3.3 A4 4 0 0 1 16 8.6" /></symbol>
+    <symbol id="i-replace" viewBox="0 0 24 24"><path d="M12 20 H20 V16" /><path d="M18 13 V7 H14" /><path d="M5 20 L17.5 7.5" /><path d="M13.5 5.5 A2.1 2.1 0 0 1 18.5 5.5 A2.1 2.1 0 0 1 13.5 5.5" /><path d="M3 20 L4.5 15.5 L13 7 L15.5 9.5 L7 18 Z" /></symbol>
+    <symbol id="i-scale" viewBox="0 0 24 24"><path d="M12 3 V21" /><path d="M5 7 H19" /><path d="M5 7 L2.5 13 A3 3 0 0 0 7.5 13 Z" /><path d="M19 7 L16.5 13 A3 3 0 0 0 21.5 13 Z" /><path d="M8 21 H16" /></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7 V19 H21 V8 H10 L8 5 H3 Z" /></symbol>
+    <symbol id="i-folder-open" viewBox="0 0 24 24"><path d="M3 5 H10 L12 8 H21 V9 H5.5 A2 2 0 0 0 3.5 11 L2 19 H17.5 L20 12 H7.5 L6.2 8.5" /></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12 A9 9 0 1 1 16.5 3.7" /><path d="M21 3 V8 H16" /></symbol>
+    <symbol id="i-rocket" viewBox="0 0 24 24"><path d="M12 2 C15.5 4 17.5 8 17.5 12 L14 15.5 H10 L6.5 12 C6.5 8 8.5 4 12 2 Z" /><circle cx="12" cy="9" r="1.8" /><path d="M10 15.5 L9 20 L12 18 L15 20 L14 15.5" /></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 L4 14 H11 L11 22 L20 10 H13 Z" /></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><path d="M12 7 V12 L15.5 14" /></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.5" /><path d="M12 2 V4 M12 20 V22 M4 12 H2 M22 12 H20 M5 5 L6.5 6.5 M17.5 17.5 L19 19 M19 5 L17.5 6.5 M6.5 17.5 L5 19" /></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 13.5 A8.5 8.5 0 1 1 10.5 4 A6.5 6.5 0 0 0 20 13.5 Z" /></symbol>
+    <symbol id="i-eraser" viewBox="0 0 24 24"><path d="M4 16 L13.5 6.5 A2 2 0 0 1 16 6.5 L18.5 9 A2 2 0 0 1 18.5 11.5 L12 18 H8 Z" /><path d="M8 18 H21" /></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3 V15 M7 10.5 L12 15.5 L17 10.5" /><path d="M4 19 H20" /></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="M4 5 H20 V19 H4 Z" /><path d="M7.5 9.5 L11 12.5 L7.5 15.5 M13 16 H17" /></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2 L20 5 V11 C20 16.5 16.5 20 12 22 C7.5 20 4 16.5 4 11 V5 Z" /><path d="M9 11.5 L11.5 14 L15 9.5" /></symbol>
+    <symbol id="i-chev-d" viewBox="0 0 24 24"><path d="M6 9.5 L12 15.5 L18 9.5" /></symbol>
+    <symbol id="i-chev-u" viewBox="0 0 24 24"><path d="M6 14.5 L12 8.5 L18 14.5" /></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M4.5 12.5 L10 18 L19.5 6.5" /></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M5 5 L19 19 M19 5 L5 19" /></symbol>
+    <symbol id="i-bulb" viewBox="0 0 24 24"><path d="M9 18 H15 M10 21 H14" /><path d="M12 3 A6 6 0 0 1 16.5 13 C15.5 14.5 14.5 15.5 14 17 H10 C9.5 15.5 8.5 14.5 7.5 13 A6 6 0 0 1 12 3 Z" /></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 8 H14 M18 8 H20 M4 16 H6 M10 16 H20" /><circle cx="16" cy="8" r="2" /><circle cx="8" cy="16" r="2" /></symbol>
+    <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="4.5" /><circle cx="12" cy="12" r="1" /></symbol>
+  </svg>
+
+  <div id="app">
+    <!-- ═══════════ 顶栏 ═══════════ -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo"><svg class="ic" style="width:18px;height:18px"><use href="#i-logo"/></svg></div>
+        <div class="name">时序红笺</div>
+      </div>
+
+      <nav class="tabs" id="tabs">
+        <button class="tab on" data-tab="single"><svg class="ic"><use href="#i-book"/></svg>单本发文</button>
+        <button class="tab" data-tab="bulk"><svg class="ic"><use href="#i-users"/></svg>批量发文</button>
+        <button class="tab" data-tab="replace"><svg class="ic"><use href="#i-replace"/></svg>章节替换</button>
+        <button class="tab" data-tab="admin"><svg class="ic"><use href="#i-scale"/></svg>账本与账号</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <select id="account-select" class="select" title="当前账号（影响发文与替换使用的登录态）">
+          <option value="">默认账号</option>
+        </select>
+        <button id="btn-login" class="btn" title="重新登录当前选中的账号">
+          <svg class="ic"><use href="#i-shield"/></svg>重置授权
+        </button>
+        <div id="status-pill" class="pill"><span class="dot"></span><em id="status-text" style="font-style:normal">就绪</em></div>
+        <button id="btn-theme" class="icon-btn" title="切换深浅主题">
+          <svg class="ic"><use id="theme-icon" href="#i-sun"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- ═══════════ 主内容（页签面板） ═══════════ -->
+    <main class="content">
+
+      <!-- ── 页签 1：单本发文 ── -->
+      <section class="pane on" id="pane-single">
+        <div class="pane-grid cols-2">
+          <div class="card span-2">
+            <h3><svg class="ic"><use href="#i-folder"/></svg> 目录配置</h3>
+            <div class="path-row" id="source-row">
+              <span class="lbl">草稿来源目录</span>
+              <code class="path" id="source-dir-text">未设置（含各书章节 TXT 的目录）</code>
+              <button class="icon-btn" id="btn-open-source" title="在文件管理器中打开"><svg class="ic"><use href="#i-folder-open"/></svg></button>
+              <button class="btn sm" id="btn-choose-source-dir">选择目录</button>
+            </div>
+            <div class="path-row" id="archive-row">
+              <span class="lbl">发布归档目录</span>
+              <code class="path" id="archive-dir-text">未设置（发布成功章节的留底目录）</code>
+              <button class="icon-btn" id="btn-open-data" title="在文件管理器中打开"><svg class="ic"><use href="#i-folder-open"/></svg></button>
+              <button class="btn sm" id="btn-choose-dir">选择目录</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3><svg class="ic"><use href="#i-book"/></svg> 选择待发小说</h3>
+              <div class="row">
+                <button class="link-btn" id="btn-example"><svg class="ic"><use href="#i-bulb"/></svg>排版规范</button>
+                <button class="link-btn" id="btn-refresh"><svg class="ic" id="refresh-icon"><use href="#i-refresh"/></svg>刷新</button>
+              </div>
+            </div>
+            <div class="book-row">
+              <select id="book-select" class="select">
+                <option value="">正在载入…</option>
+              </select>
+            </div>
+            <div class="stat-row">
+              <span>已发布卷数</span><b id="published-volume-status">0</b>
+              <span class="sub" id="book-status" style="margin-left:auto"></span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3><svg class="ic"><use href="#i-sliders"/></svg> 发布参数</h3>
+            </div>
+            <label class="field">
+              <span>发布章节数量（留空 = 全部待发）</span>
+              <input id="publish-count" type="number" min="1" step="1" placeholder="留空则发布全部" />
+            </label>
+            <label class="field">
+              <span>目标归档分卷（选填）</span>
+              <input id="volume-num" type="number" min="1" step="1" placeholder="例如 2 = 第二卷" />
+            </label>
+            <label class="switch" style="margin-bottom:4px">
+              <input type="checkbox" id="no-backup-check" />
+              <span>不留底<span class="switch-sub">（发布正文不存入归档目录；账本模式仍记进度）</span></span>
+            </label>
+            <label class="switch">
+              <input type="checkbox" id="keep-format-check" />
+              <span>保留原稿格式<span class="switch-sub">（不压缩空行与缩进）</span></span>
+            </label>
+            <div class="card" style="background:var(--panel-2); border-color:var(--line-soft); box-shadow:none">
+              <label class="switch">
+                <input type="checkbox" id="schedule-check" checked />
+                <span>定时发布<span class="switch-sub"> —— 明天 <span id="schedule-time-label">10:00</span> 上线</span></span>
+              </label>
+              <input type="time" id="schedule-time" value="10:00" style="margin-top:9px; width:120px" />
+              <p class="hint">不勾选则立即发布；勾选后在平台发布设置面板自动填入「明天 + 上方时刻」</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:14px">
+          <div class="card-head">
+            <h3><svg class="ic"><use href="#i-rocket"/></svg> 启动</h3>
+          </div>
+          <button id="btn-start" class="btn primary big">
+            <svg class="ic" style="width:17px;height:17px"><use href="#i-rocket"/></svg>
+            <span id="btn-start-label">启动全自动发文</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- ── 页签 2：多账号批量发文 ── -->
+      <section class="pane" id="pane-bulk">
+        <div class="pane-grid cols-2">
+          <div class="card">
+            <div class="card-head">
+              <h3><svg class="ic"><use href="#i-users"/></svg> 目标账号</h3>
+              <span class="sub">全部取消勾选 = 执行全部账号</span>
+            </div>
+            <div id="bulk-accounts" class="chips"><span class="sub">加载中…</span></div>
+            <p id="bulk-accounts-hint" class="hint" style="display:none">未检测到 accounts.json，无法批量发文。参考 README 创建后刷新本页。</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3><svg class="ic"><use href="#i-target"/></svg> 批量参数</h3>
+            </div>
+            <label class="field">
+              <span>每本书发布章数（各发最早 N 章，默认 1）</span>
+              <input id="bulk-count" type="number" min="1" step="1" value="1" />
+            </label>
+            <label class="field">
+              <span>目标归档分卷（选填）</span>
+              <input id="bulk-volume-num" type="number" min="1" step="1" placeholder="留空 = 不切卷" />
+            </label>
+            <div class="card" style="background:var(--panel-2); border-color:var(--line-soft); box-shadow:none">
+              <label class="switch">
+                <input type="checkbox" id="bulk-schedule-check" checked />
+                <span>定时发布<span class="switch-sub"> —— 明天 <span id="bulk-schedule-time-label">10:00</span> 上线</span></span>
+              </label>
+              <input type="time" id="bulk-schedule-time" value="10:00" style="margin:9px 0 11px; width:120px" />
+              <label class="switch">
+                <input type="checkbox" id="bulk-nobackup-check" />
+                <span>不留底<span class="switch-sub">（正文不存归档目录）</span></span>
+              </label>
+              <label class="switch">
+                <input type="checkbox" id="bulk-keepformat-check" />
+                <span>保留原稿格式<span class="switch-sub">（不压缩空行缩进）</span></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="card span-2">
+            <div class="card-head">
+              <h3><svg class="ic"><use href="#i-bolt"/></svg> 执行</h3>
+              <span class="sub">等价命令行 <code>python publish.py --all-accounts</code></span>
+            </div>
+            <button id="btn-bulk-start" class="btn primary big">
+              <svg class="ic" style="width:17px;height:17px"><use href="#i-bolt"/></svg>
+              <span id="btn-bulk-label">批量发文</span>
+            </button>
+            <p class="hint">每个选中账号依次发布其名下每本书最早 N 章；登录态过期 / 浏览器起不来的账号自动跳过，不影响其余账号。结束后右侧日志输出【发完总览】。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── 页签 3：替换已发布章节 ── -->
+      <section class="pane" id="pane-replace">
+        <div class="pane-grid cols-2">
+          <div class="card span-2">
+            <div class="card-head">
+              <h3><svg class="ic"><use href="#i-replace"/></svg> 替换已发布章节</h3>
+              <span class="sub">使用右上角所选账号的登录态</span>
+            </div>
+            <label class="field">
+              <span>番茄作家后台显示的完整书名</span>
+              <input id="replacement-book" type="text" placeholder="例如：破案就变强？这年轻专家太邪门！" />
+            </label>
+            <label class="field" style="max-width:280px">
+              <span>修订稿是否使用 AI（平台要求如实申报）</span>
+              <select id="replacement-ai" class="select">
+                <option value="">请选择</option>
+                <option value="是">是</option>
+                <option value="否">否</option>
+              </select>
+            </label>
+            <button id="btn-preview-replacement" class="btn">
+              <svg class="ic"><use href="#i-folder"/></svg>选择 TXT 修订稿并预览
+            </button>
+            <p class="hint">支持一个文件合并多章（每章以「第X章 标题」行开头）。预览核对章号 / 标题 / 字数后才会提交；修改前原稿自动 JSON 备份到归档目录，失败章节不阻断整批。</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── 页签 4：账本与账号 ── -->
+      <section class="pane" id="pane-admin">
+        <div class="pane-grid cols-2">
+          <div class="card">
+            <div class="card-head">
+              <h3><svg class="ic"><use href="#i-shield"/></svg> 账号凭证状态</h3>
+              <button class="link-btn" id="btn-refresh-states"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
+            </div>
+            <div id="account-states" class="state-list"><span class="sub">加载中…</span></div>
+            <p class="hint">绿 = 登录态文件存在（可发文）；红 = 未登录。凭证一般有效数天~数周，过期后在顶栏选中该账号点【重置授权】。</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3><svg class="ic"><use href="#i-scale"/></svg> 账本对齐（不发任何章）</h3>
+            </div>
+            <div class="align-book">当前选书：<b id="align-book-label">未选择</b></div>
+            <div class="align-row" style="margin-top:11px">
+              <span>把存稿对齐到第</span>
+              <input id="align-chapter" type="number" min="1" step="1" placeholder="N" />
+              <span>章</span>
+              <button id="btn-align" class="btn">执行对齐</button>
+            </div>
+            <p class="hint">等价命令行 <code>publish.py --reset-to N</code>：把存稿里 ≤N 的章号全部记为已发布（账本 .progress.json）。仅当你在番茄后台已手动发过这些章节时才需要；否则这些章节会被永久跳过。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ═══════════ 底部日志控制台（跟随主题） ═══════════ -->
+    <footer class="logbar" id="logbar">
+      <div class="log-resizer" id="log-resizer" title="上下拖动调节日志区高度"></div>
+      <div class="logbar-head">
+        <span class="logbar-title"><svg class="ic"><use href="#i-terminal"/></svg>运行日志</span>
+        <div class="progress" id="progress">
+          <div class="p-track"><div class="p-fill" id="progress-bar"></div></div>
+          <span class="p-text" id="progress-text">0/0</span>
+        </div>
+        <span class="log-count" id="log-count"></span>
+        <div class="logbar-actions">
+          <button class="btn sm" id="btn-export-log" title="导出为 txt"><svg class="ic"><use href="#i-download"/></svg>导出</button>
+          <button class="btn sm" id="btn-clear"><svg class="ic"><use href="#i-eraser"/></svg>清空</button>
+          <button class="icon-btn" id="btn-log-toggle" title="折叠 / 展开">
+            <svg class="ic"><use id="log-toggle-icon" href="#i-chev-d"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="log" id="log">
+        <div class="log-line">&gt; 系统终端就绪，等待执行。</div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ═══════════ 全局弹窗 ═══════════ -->
+  <div class="modal" id="modal">
+    <div class="modal-box">
+      <div class="modal-head">
+        <div class="modal-icon q" id="modal-icon"><svg class="ic" style="width:17px;height:17px"><use href="#i-check"/></svg></div>
+        <div class="modal-title" id="modal-title">系统提醒</div>
+        <button class="icon-btn modal-x" id="modal-x"><svg class="ic"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="modal-msg" id="modal-msg">请稍候…</div>
+      <div class="modal-foot">
+        <button class="btn" id="modal-cancel">取消</button>
+        <button class="btn primary" id="modal-ok">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

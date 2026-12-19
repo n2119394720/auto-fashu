@@ -1,0 +1,72 @@
+# 番茄自动发布隔离目录
+uploaded/
+chapters/
+images/
+docx/
+logs/
+*.log
+screenshots/
+fanqie_publish_debug_*.png
+
+# 账号敏感登录凭据 (极其重要，绝对不可上传！)
+# 登录态、账号、本机配置：连同备份和临时后缀一起忽略
+*state*.json
+*state*.json.*
+accounts*.json
+accounts*.json.*
+config*.json
+config*.json.*
+
+# 通用凭据、Cookie 原始导出与私钥
+.env
+.env.*
+*.env
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*cookie*.json
+raw_export*.json
+cookies/
+cookie_exports/
+*cookie*/
+auth.json
+token*.json
+credentials*.json
+*secret*.json
+*secret*.txt
+secrets/
+
+# 备份、临时与交换文件
+*.bak
+*.bak.json
+*.orig
+*.tmp
+*.swp
+*~
+
+# Python 及环境相关
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+Pipfile.lock
+
+# IDE / 系统相关
+.vscode/
+.idea/
+.claude/
+.cursor/
+.DS_Store
+Thumbs.db
+
+# 打包构建相关
+build/
+dist/
+*.spec
