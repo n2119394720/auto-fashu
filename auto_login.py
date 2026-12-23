@@ -18,11 +18,13 @@ auto_login.py —— 多账号密码自动登录模块
 
 安全说明：accounts.json 内含明文密码，已被 .gitignore 保护，切勿上传或分享给他人。
 """
+from dataclasses import dataclass
 import json
 import os
 import sys
 import time
-from playwright.sync_api import Error as PlaywrightError, sync_playwright
+from urllib.parse import urlsplit
+from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, sync_playwright
 
 ACCOUNTS_FILE = "accounts.json"
 AUTHOR_URL = "https://fanqienovel.com/main/writer/?enter_from=author_zone"
@@ -101,30 +103,43 @@ class BrowserLaunchError(RuntimeError):
     """指定账号的浏览器未能启动。"""
 
 
-def _launch_browser(p, account_id=None):
-    """按账号启动指定浏览器，无指定账号时沿用旧版的启动顺序。"""
+def _launch_browser(p, account_id=None, *, headless=False):
+    """按账号启动指定浏览器；默认可见（登录流程），无人值守体检/发文显式传 headless=True。
+
+    无指定账号时沿用 Edge → Chrome → 内置 Chromium 的启动顺序。所有失败都包装为
+    BrowserLaunchError，调用方据此报告“浏览器未启动”，不能当作登录态过期。
+    """
+    mode = "无头模式" if headless else "可见模式"
     if account_id is not None:
         if account_id in ("a1", "a2"):
             channel, name = "msedge", "Microsoft Edge"
         else:
             channel, name = "chrome", "Google Chrome"
         try:
-            return p.chromium.launch(headless=False, channel=channel)
-        except PlaywrightError as exc:
+            return p.chromium.launch(headless=bool(headless), channel=channel)
+        except Exception as exc:
             raise BrowserLaunchError(
-                f"账号 [{account_id}] 无法启动 {name}，请确认浏览器已安装且可以正常打开。"
+                f"账号 [{account_id}] 无法启动 {name}（{mode}），请确认浏览器已安装且可以正常打开。"
             ) from exc
 
+    last_error = None
     for channel in ("msedge", "chrome"):
         try:
-            return p.chromium.launch(headless=False, channel=channel)
-        except PlaywrightError:
+            return p.chromium.launch(headless=bool(headless), channel=channel)
+        except Exception as exc:
+            last_error = exc
             continue
-    return p.chromium.launch(headless=False)
+    try:
+        return p.chromium.launch(headless=bool(headless))
+    except Exception as exc:
+        raise BrowserLaunchError(
+            f"账号 [默认] 无法启动 Microsoft Edge / Google Chrome / 内置 Chromium（{mode}），"
+            "请确认浏览器已安装且可以正常打开。"
+        ) from exc
 
 
 def _check_state_alive(context, page):
-    """检查现有登录态是否仍然可用（能进作家后台且不被踢回登录页）。"""
+    """旧版快速检查（仅供旧登录流程兼容）。新代码请用三态 probe_login_state。"""
     try:
         page.goto(AUTHOR_URL, timeout=60000)
         page.wait_for_timeout(4000)
@@ -137,6 +152,164 @@ def _check_state_alive(context, page):
         return "/login" not in (page.url or "")
     except Exception:
         return False
+
+
+@dataclass(frozen=True)
+class LoginStateProbe:
+    """登录态三态结果：alive / expired / unknown。
+
+    used_visible 表示有效性由可见浏览器最终确认，后续发文应切到可见模式排查。
+    code 为稳定分类：alive / expired / captcha / navigation_error / non_author /
+    unreadable_url / visible_launch_failed / launch_failed 等。
+    """
+    status: str
+    reason: str
+    used_visible: bool = False
+    code: str = ""
+
+
+def _probe_once(state_file, account_id=None, *, headless=True, log=print):
+    """在独立浏览器里探测一次登录态并总是关闭；绝不自动执行登录。"""
+    with sync_playwright() as p:
+        browser = None
+        context = None
+        try:
+            browser = _launch_browser(p, account_id, headless=headless)
+            context = browser.new_context(storage_state=state_file)
+            page = context.new_page()
+            try:
+                page.goto(AUTHOR_URL, timeout=60000)
+                page.wait_for_timeout(4000)
+            except PlaywrightTimeout:
+                return "unknown", "作家后台加载超时", "navigation_error"
+            except Exception as exc:
+                return "unknown", f"作家后台加载异常（{type(exc).__name__}）", "navigation_error"
+
+            def inspect_page():
+                # 无头/可见都只认公开的登录页跳转作为失效证据，不把缺少登录控件当作已失效。
+                try:
+                    url = page.url
+                except Exception:
+                    return "unknown", "无法读取当前页面地址", "unreadable_url"
+                if not isinstance(url, str) or not url.strip():
+                    return "unknown", "当前页面地址为空，无法确认", "unreadable_url"
+                try:
+                    parsed = urlsplit(url)
+                except ValueError:
+                    return "unknown", "当前页面地址无法解析", "unreadable_url"
+                if parsed.scheme not in ("http", "https") or parsed.hostname not in (
+                        "fanqienovel.com", "www.fanqienovel.com"):
+                    return "unknown", "当前页面不是番茄作家后台（可能被跳转）", "non_author"
+                if parsed.path.rstrip("/").endswith("/login") or "/login/" in parsed.path:
+                    return "expired", "平台将页面明确重定向到登录页", "expired"
+                try:
+                    captcha = _captcha_visible(page)
+                except Exception:
+                    captcha = None
+                if captcha is True:
+                    return "unknown", "页面出现验证码/安全验证，本模式无法代表真实登录态", "captcha"
+                if captcha is not False:
+                    return "unknown", "无法确认页面是否有验证码", "captcha"
+                return None
+
+            verdict = inspect_page()
+            if verdict:
+                return verdict
+            try:
+                page.wait_for_timeout(2000)
+            except Exception as exc:
+                return "unknown", f"二次读取页面超时/异常（{type(exc).__name__}）", "navigation_error"
+            verdict = inspect_page()
+            if verdict:
+                return verdict
+
+            try:
+                context.storage_state(path=state_file)
+            except Exception as exc:
+                # 页面仍可用，原存储不会被破坏；发文可继续用原登录态。
+                log(f"[登录体检] 登录态有效，但刷新凭证文件失败（{type(exc).__name__}），将沿用原文件")
+            return "alive", "已进入作家后台，未发现登录跳转或验证码", "alive"
+        except BrowserLaunchError:
+            raise
+        except Exception as exc:
+            return "unknown", f"登录态体检异常（{type(exc).__name__}）", "probe_error"
+        finally:
+            if context is not None:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+
+
+def probe_login_state(account_id=None, *, state_file=None, log=print, headless=True):
+    """三态登录体检：先无头；非 alive 时用新的可见浏览器有界复核一次。
+
+    只有最终可见页面明确跳到 /login 才返回 expired。无头启动失败、验证码、
+    未知页面或可见复核技术失败均返回 unknown，不混报为过期，不自动重试/登录。
+    """
+    if not state_file:
+        if account_id is None:
+            state_file = "state.json"
+        else:
+            state_file = state_file_for(load_accounts()[account_id])
+    tag = f"[{account_id or '默认'}]"
+    mode = "无头" if headless else "可见"
+    code = ""
+
+    try:
+        status, reason, code = _probe_once(state_file, account_id, headless=headless, log=log)
+    except BrowserLaunchError as exc:
+        if not headless:
+            log(f"{tag} ⚠️ 可见浏览器未能启动：{exc}")
+            return LoginStateProbe("unknown", str(exc), used_visible=False,
+                                   code="visible_launch_failed")
+        status, reason, code = "unknown", str(exc), "launch_failed"
+
+    if status == "alive":
+        if headless:
+            log(f"{tag} ✅ {mode}体检确认登录态有效")
+        return LoginStateProbe("alive", reason, used_visible=not headless, code=code)
+
+    if not headless:
+        # 已经是可见体检：不再启动第二个可见窗口。保留原三态结论，只有 expired 明确判失效。
+        return LoginStateProbe(status, reason, used_visible=True, code=code or status)
+
+    if code == "launch_failed":
+        log(f"{tag} ⚠️ 无头浏览器未能启动：{reason}")
+    else:
+        log(f"{tag} ⚠️ {mode}体检未确认登录态有效（{reason}），自动打开可见浏览器复核一次…")
+
+    try:
+        visible_status, visible_reason, visible_code = _probe_once(
+            state_file, account_id, headless=False, log=log)
+    except BrowserLaunchError as exc:
+        if code == "launch_failed":
+            return LoginStateProbe(
+                "unknown",
+                f"无头浏览器未能启动（{reason}）；可见浏览器也未能启动（{exc}）",
+                used_visible=False, code="launch_failed")
+        log(f"{tag} ⚠️ 可见浏览器复核未能启动：{exc}")
+        return LoginStateProbe(
+            "unknown",
+            f"{mode}体检未确认（{reason}）；可见浏览器复核未能启动（{exc}）",
+            used_visible=False, code="visible_launch_failed")
+
+    if visible_status == "alive":
+        log(f"{tag} ✅ 可见浏览器复核确认登录态有效，后续发文将使用可见模式")
+        return LoginStateProbe("alive", visible_reason, used_visible=True, code=visible_code)
+    if visible_status == "expired":
+        log(f"{tag} ❌ 可见浏览器复核明确跳到登录页：登录态已失效，请重新登录")
+        return LoginStateProbe("expired", visible_reason, used_visible=True, code="expired")
+    log(f"{tag} ⚠️ 可见浏览器复核仍无法确认（{visible_reason}）；未确认登录态失效，本次不发布")
+    return LoginStateProbe(
+        "unknown",
+        f"{mode}体检未确认（{reason}）；可见复核未确认（{visible_reason}）",
+        used_visible=True, code=visible_code or "unknown")
 
 
 def _switch_to_password_mode(page):
@@ -183,12 +356,14 @@ def _click_submit(page):
 
 
 def _captcha_visible(page):
+    """保守判断验证码是否可见；任何一档读不清都返回 None，不当作“没有验证码”。"""
     for sel in CAPTCHA_SELECTORS:
         try:
             if page.locator(sel).first.is_visible(timeout=200):
                 return True
         except Exception:
-            continue
+            # 第一档不存在与“检查本身失败”要分开；后一种不能静默当作 False。
+            return None
     return False
 
 

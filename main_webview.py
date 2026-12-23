@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import threading
 from datetime import datetime
 
@@ -9,13 +10,11 @@ import webview
 from playwright.sync_api import sync_playwright
 
 from auto_login import (
-    BrowserLaunchError,
-    _check_state_alive,
-    _launch_browser,
     book_title_for,
     books_for,
     load_accounts,
     password_login,
+    probe_login_state,
     state_file_for,
 )
 from progress_lib import book_remaining, reset_to
@@ -24,6 +23,18 @@ from replace_chapters import load_revisions, replace_book
 
 STATE_FILE = "state.json"
 CONFIG_FILE = "config.json"
+
+
+def _headless_enabled(config):
+    """三种无人值守任务（批量发文/单本发文/替换章节）共用的无头开关归一化：
+    只有显式的布尔 False 才关闭无头；缺失、字符串 "false"、0、null 等一律保持开启（默认无头）。"""
+    value = config.get('headless_publish')
+    return not (type(value) is bool and value is False)
+
+
+def _effective_headless(headless_setting, used_visible):
+    """共享无头设置是否对后续发文任务生效：若本次登录体检用过可见复核，则沿用可见模式。"""
+    return bool(headless_setting and not used_visible)
 
 
 class _DropNativeNoise(logging.Filter):
@@ -46,6 +57,7 @@ logging.getLogger('webview').addFilter(_DropNativeNoise())
 class Api:
     def __init__(self):
         self.window = None
+        self._config_lock = threading.RLock()
         self.config = self.load_config()
         self._revision_preview = None
 
@@ -67,16 +79,47 @@ class Api:
                     data = json.load(f)
                     default_config.update(data)
             except Exception: pass
+        # 只有真正的 JSON false 才关闭无头；缺失、字符串 "false"、0、null 等一律保持开启。
+        default_config['headless_publish'] = _headless_enabled(default_config)
         return default_config
 
     def save_config(self):
+        tmp_path = None
         try:
-            with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-                json.dump(self.config, f, indent=4, ensure_ascii=False)
-        except Exception: pass
+            parent = os.path.dirname(os.path.abspath(CONFIG_FILE))
+            with self._config_lock:
+                with tempfile.NamedTemporaryFile(
+                        mode='w', encoding='utf-8', dir=parent,
+                        prefix='.config-', suffix='.tmp', delete=False) as tmp:
+                    tmp_path = tmp.name
+                    json.dump(self.config, tmp, indent=4, ensure_ascii=False)
+                os.replace(tmp_path, CONFIG_FILE)
+                tmp_path = None
+            return True
+        except Exception as exc:
+            self.log(f"保存配置失败：{exc}", "text-red-500")
+            return False
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def get_config(self):
-        return self.config
+        return dict(self.config)
+
+    def set_headless_publish(self, enabled):
+        """持久化三种无人值守任务共用的无头设置；失败回滚，不关闭登录。"""
+        if type(enabled) is not bool:
+            return {"ok": False, "error": "无头运行设置必须为布尔值"}
+        with self._config_lock:
+            previous = self.config.get('headless_publish', True)
+            self.config['headless_publish'] = enabled
+            if self.save_config():
+                return {"ok": True, "headless_publish": enabled}
+            self.config['headless_publish'] = previous
+            return {"ok": False, "error": "无头运行设置保存失败，已恢复原设置"}
 
     def choose_dir(self, key='archive_dir'):
         if not self.window: return None
@@ -228,6 +271,7 @@ class Api:
 
         summary = []
         total_published = 0
+        book_published = {}
         for aid in ids:
             account = accounts[aid]
             sf = state_file_for(account)
@@ -238,26 +282,29 @@ class Api:
                 summary.append({"id": aid, "published": 0, "skipped": "未登录"})
                 continue
 
-            # 发书前体检登录态：已失效就整账号跳过（与 CLI publish_account 一致）
+            # 发书前向公共体检传共享配置：无头不确定时才允许一次可见复核；
+            # 复核确认后，本账号剩余全部发书任务都沿用可见模式。
+            headless_setting = _headless_enabled(self.config)
             try:
-                with sync_playwright() as p:
-                    browser = _launch_browser(p, aid)
-                    try:
-                        ctx = browser.new_context(storage_state=sf)
-                        alive = _check_state_alive(ctx, ctx.new_page())
-                    finally:
-                        browser.close()
+                probe = probe_login_state(
+                    aid, state_file=sf, log=self.log, headless=headless_setting,
+                )
             except Exception as exc:
-                if isinstance(exc, BrowserLaunchError):
-                    self.log(f"账号 [{aid}] {exc}", "text-yellow-500")
-                else:
-                    self.log(f"账号 [{aid}] 登录态体检异常：{exc}", "text-yellow-500")
-                summary.append({"id": aid, "published": 0, "skipped": "体检失败"})
+                self.log(f"账号 [{aid}] 登录态无法确认（体检异常：{exc}），跳过该账号、不发布", "text-yellow-500")
+                summary.append({"id": aid, "published": 0, "skipped": "登录态未确认"})
                 continue
-            if not alive:
+            if probe.status == "expired":
                 self.log(f"账号 [{aid}] 登录态 {sf} 已过期，跳过该账号 —— 请重新登录后再跑批量", "text-yellow-500 font-bold")
                 summary.append({"id": aid, "published": 0, "skipped": "登录态已过期"})
                 continue
+            if probe.status != "alive":
+                self.log(f"账号 [{aid}] 登录态未确认（{probe.reason}），跳过该账号、不发布", "text-yellow-500 font-bold")
+                skipped = ("浏览器启动失败" if probe.code in {"launch_failed", "visible_launch_failed"}
+                           else "登录态未确认")
+                summary.append({"id": aid, "published": 0, "skipped": skipped})
+                continue
+
+            effective_headless = _effective_headless(headless_setting, probe.used_visible)
 
             self.log(f"━━━ 账号 [{aid}] 开始批量发文（每本书各发最早 {count} 章）━━━", "text-cyan-300 font-bold")
             acct_published = 0
@@ -275,9 +322,11 @@ class Api:
                         export_backup=not no_backup, book_title=book_title, interactive=False,
                         scheduled=scheduled, schedule_time=schedule_time, keep_format=keep_format,
                         account_id=aid, log=self.log, progress=self._update_progress,
-                        on_issue=show_issue,
+                        on_issue=show_issue, headless_publish=effective_headless,
                     )
                     acct_published += n
+                    book_published[book] = book_published.get(book, 0) + n
+                    self.log(f"  账号 [{aid}] 【{book}】 成功发布 {n} 章", "text-green-400 font-bold")
                 except BrowserLaunchError as exc:
                     self.log(f"  账号 [{aid}] 【{book}】 {exc}", "text-red-500")
                 except (OSError, ValueError) as exc:
@@ -286,7 +335,7 @@ class Api:
             self.log(f"✅ 账号 [{aid}] 结束：本次共成功发布 {acct_published} 章", "text-green-400 font-bold")
             summary.append({"id": aid, "published": acct_published})
 
-        self.log_remaining_books(source_dir)
+        self.log_remaining_books(source_dir, published=book_published)
         self.log(f"🏁 批量发文完成：{len(summary)} 个账号，共成功发布 {total_published} 章", "text-green-400 font-bold")
         return {"published": total_published, "accounts": summary}
 
@@ -433,16 +482,20 @@ class Api:
         except Exception as e:
             self.log(f"打开目录失败: {e}", "text-red-500")
 
-    def log_remaining_books(self, source_dir, highlight=None):
+    def log_remaining_books(self, source_dir, highlight=None, published=None):
         """发文流程结束后，统计并输出每一本书还剩余多少章没发。
 
         账本书（目录里有 .progress.json 或多章大文件）按账本统计“存稿有、未记账”的章；
         普通书按源目录里还剩下的 txt 文件数统计（已发的已被移走归档）。
         highlight：本次刚发完的书名，该行会高亮显示。
+        published：{书名: 本次成功发布章数}，提供时每本书额外标注“本次成功发布 N 章”。
         """
         if not source_dir or not os.path.isdir(source_dir):
             return
-        self.log("\n📊 发完总览：每一本书还剩余多少章没发", "text-cyan-300 font-bold")
+        header = "📊 发完总览：每一本书还剩余多少章没发"
+        if published:
+            header = "📊 发完总览：每本书还剩多少章 / 本次成功发了几章"
+        self.log(f"\n{header}", "text-cyan-300 font-bold")
         total = 0
         shown = 0
         unreadable = 0
@@ -459,13 +512,14 @@ class Api:
                 unreadable += 1
                 continue
             shown += 1
+            pub = f"｜本次成功发布 {published[name]} 章" if published and name in published else ""
             if remaining == 0:
                 color = "text-green-400 font-bold" if name == highlight else "text-green-400"
-                self.log(f"   · {name}: 已全部发完 ✅（剩余 0 章）", color)
+                self.log(f"   · {name}: 已全部发完 ✅（剩余 0 章）{pub}", color)
             else:
                 tail = f"，下一待发：第{nxt}章" if nxt else ""
                 color = "text-yellow-300 font-bold" if name == highlight else "text-gray-300"
-                self.log(f"   · {name}: 还剩 {remaining} 章没发{tail}", color)
+                self.log(f"   · {name}: 还剩 {remaining} 章没发{tail}{pub}", color)
                 total += remaining
         if unreadable:
             self.log(f"已统计 {shown} 本书，合计剩余 {total} 章。另有 {unreadable} 本无法统计。", "text-yellow-500")
@@ -525,8 +579,10 @@ class Api:
         state_file, book_title, revisions, archive_dir, ai_usage, account_id = preview
         self.log(f"开始替换《{book_title}》的 {len(revisions)} 章标题与正文", "text-accent-400")
         self._update_progress(0, len(revisions))
+        headless_setting = _headless_enabled(self.config)
         return replace_book(state_file, book_title, revisions, archive_dir, ai_usage,
-                            log=self.log, progress=self._update_progress, account_id=account_id or None)
+                            log=self.log, progress=self._update_progress, account_id=account_id or None,
+                            headless_publish=headless_setting)
 
     def start_publish(self, book_name_filter, publish_count, volume_num, account_id=None,
                       schedule_publish=False, schedule_time="10:00", no_backup=False,
@@ -558,18 +614,29 @@ class Api:
                 if self.window:
                     self.window.create_confirmation_dialog('发布暂停', message)
 
+            headless_setting = _headless_enabled(self.config)
+            probe = probe_login_state(
+                account_id or None, state_file=state_file, log=self.log,
+                headless=headless_setting,
+            )
+            if probe.status == "expired":
+                return {"error": f"登录态已过期：{state_file}。请先重新登录，本次未发布任何章节。"}
+            if probe.status != "alive":
+                return {"error": f"无法确认登录态是否有效（{probe.reason}），本次未发布任何章节。请检查浏览器或重新登录后再试。"}
+            effective_headless = _effective_headless(headless_setting, probe.used_visible)
             done = publish_from_directory(
                 state_file, book_name_filter, book_dir, volume_dir, count=publish_count,
                 volume_num=volume_num, account_id=account_id, book_title=book_title,
                 scheduled=schedule_publish, schedule_time=schedule_time, interactive=False,
                 export_backup=not no_backup, keep_format=keep_format,
                 log=self.log, progress=self._update_progress, on_issue=show_issue,
+                headless_publish=effective_headless,
             )
         except Exception as exc:
             self.log(f"发文流程停止：{exc}", "text-red-500")
             return {"error": str(exc)}
 
-        self.log_remaining_books(source_dir, highlight=book_name_filter)
+        self.log_remaining_books(source_dir, highlight=book_name_filter, published={book_name_filter: done})
         return {"done": done}
 
 

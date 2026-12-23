@@ -36,33 +36,44 @@
   </svg>
 
   <div id="app">
-    <!-- ═══════════ 顶栏 ═══════════ -->
-    <header class="topbar">
+    <!-- ═══════════ 左侧栏：品牌 · 导航 · 主题/状态 ═══════════ -->
+    <aside class="sidebar">
       <div class="brand">
         <div class="logo"><svg class="ic" style="width:18px;height:18px"><use href="#i-logo"/></svg></div>
         <div class="name">时序红笺</div>
       </div>
 
       <nav class="tabs" id="tabs">
-        <button class="tab on" data-tab="single"><svg class="ic"><use href="#i-book"/></svg>单本发文</button>
-        <button class="tab" data-tab="bulk"><svg class="ic"><use href="#i-users"/></svg>批量发文</button>
-        <button class="tab" data-tab="replace"><svg class="ic"><use href="#i-replace"/></svg>章节替换</button>
-        <button class="tab" data-tab="admin"><svg class="ic"><use href="#i-scale"/></svg>账本与账号</button>
+        <button class="tab on" data-tab="single"><svg class="ic"><use href="#i-book"/></svg><span>单本发文</span></button>
+        <button class="tab" data-tab="bulk"><svg class="ic"><use href="#i-users"/></svg><span>批量发文</span></button>
+        <button class="tab" data-tab="replace"><svg class="ic"><use href="#i-replace"/></svg><span>章节替换</span></button>
+        <button class="tab" data-tab="admin"><svg class="ic"><use href="#i-scale"/></svg><span>账本与账号</span></button>
       </nav>
 
-      <div class="topbar-actions">
+      <div class="sidebar-foot">
+        <button id="btn-theme" class="icon-btn" title="切换深浅主题">
+          <svg class="ic"><use id="theme-icon" href="#i-sun"/></svg>
+        </button>
+        <div id="status-pill" class="pill"><span class="dot"></span><em id="status-text" style="font-style:normal">就绪</em></div>
+      </div>
+    </aside>
+
+    <!-- ═══════════ 主区：上下文条 · 面板 · 日志 ═══════════ -->
+    <div class="main-col">
+      <header class="topbar">
         <select id="account-select" class="select" title="当前账号（影响发文与替换使用的登录态）">
           <option value="">默认账号</option>
         </select>
         <button id="btn-login" class="btn" title="重新登录当前选中的账号">
           <svg class="ic"><use href="#i-shield"/></svg>重置授权
         </button>
-        <div id="status-pill" class="pill"><span class="dot"></span><em id="status-text" style="font-style:normal">就绪</em></div>
-        <button id="btn-theme" class="icon-btn" title="切换深浅主题">
-          <svg class="ic"><use id="theme-icon" href="#i-sun"/></svg>
-        </button>
-      </div>
-    </header>
+        <div class="runtime-bar">
+          <label class="switch" title="无头发文＝发文/替换在后台运行、不弹浏览器窗口（单本·批量·替换共用）；关闭＝弹出可见窗口，登录态失效时可手动复核。仅影响发布流程，登录始终可见。">
+            <input type="checkbox" id="headless-publish-check" checked />
+            <span>无头发文<span class="switch-sub">单本 · 批量 · 替换共用</span></span>
+          </label>
+        </div>
+      </header>
 
     <!-- ═══════════ 主内容（页签面板） ═══════════ -->
     <main class="content">
@@ -131,7 +142,7 @@
                 <span>定时发布<span class="switch-sub"> —— 明天 <span id="schedule-time-label">10:00</span> 上线</span></span>
               </label>
               <input type="time" id="schedule-time" value="10:00" style="margin-top:9px; width:120px" />
-              <p class="hint">不勾选则立即发布；勾选后在平台发布设置面板自动填入「明天 + 上方时刻」</p>
+              <p class="hint">不勾选则立即发布；勾选后每章提交前都实读核对平台定时开关、明天日期与上方时刻，设置未确认不提交。</p>
             </div>
           </div>
         </div>
@@ -197,7 +208,7 @@
               <svg class="ic" style="width:17px;height:17px"><use href="#i-bolt"/></svg>
               <span id="btn-bulk-label">批量发文</span>
             </button>
-            <p class="hint">每个选中账号依次发布其名下每本书最早 N 章；登录态过期 / 浏览器起不来的账号自动跳过，不影响其余账号。结束后右侧日志输出【发完总览】。</p>
+            <p class="hint">每个选中账号依次发布其名下每本书最早 N 章；无视窗后台先体检登录态（未确认时可见复核一次），过期 / 未确认 / 浏览器启动失败都会跳过该账号、不发布，不影响其余账号。结束后右侧日志输出【发完总览】。</p>
           </div>
         </div>
       </section>
@@ -225,7 +236,7 @@
             <button id="btn-preview-replacement" class="btn">
               <svg class="ic"><use href="#i-folder"/></svg>选择 TXT 修订稿并预览
             </button>
-            <p class="hint">支持一个文件合并多章（每章以「第X章 标题」行开头）。预览核对章号 / 标题 / 字数后才会提交；修改前原稿自动 JSON 备份到归档目录，失败章节不阻断整批。</p>
+            <p class="hint">支持一个文件合并多章（每章以「第X章 标题」行开头）。预览核对章号 / 标题 / 字数后才会提交；提交沿用顶栏「无头发文」设置（默认开启）。修改前原稿自动 JSON 备份到归档目录，失败章节不阻断整批。</p>
           </div>
         </div>
       </section>
@@ -281,6 +292,7 @@
         <div class="log-line">&gt; 系统终端就绪，等待执行。</div>
       </div>
     </footer>
+    </div><!-- /main-col -->
   </div>
 
   <!-- ═══════════ 全局弹窗 ═══════════ -->

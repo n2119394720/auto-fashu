@@ -418,8 +418,12 @@ def _write_skip_report(backup_dir, skipped):
     return report
 
 
-def replace_book(state_file, book_title, revisions, archive_dir, ai_usage, *, log, progress, account_id=None):
+def replace_book(state_file, book_title, revisions, archive_dir, ai_usage, *, log, progress, account_id=None,
+                 headless_publish=True):
     """Preflight the whole batch; back up each existing title and body before filling them.
+
+    headless_publish=True（默认）无人值守运行在无头浏览器；CLI `--visible` 或调用方
+    可显式传 False 临时排查界面。只改变浏览器启动方式，不改变提交/预览复核安全边界。
 
     章节级失败（内容风险、平台要求补充信息等）不会中断整批：跳过该章、记录原因并继续下一章；
     作品/章节定位等批量级失败仍会停止整批。结果里的 skipped 为「第N章：原因」清单，
@@ -431,7 +435,7 @@ def replace_book(state_file, book_title, revisions, archive_dir, ai_usage, *, lo
     skipped_report = None
     try:
         with sync_playwright() as playwright:
-            browser = _launch_browser(playwright, account_id)
+            browser = _launch_browser(playwright, account_id, headless=headless_publish)
             try:
                 context = browser.new_context(storage_state=state_file)
                 page = context.new_page()
@@ -525,6 +529,7 @@ def main(argv=None):
     parser.add_argument('--ai', choices=('yes', 'no'), help='修订稿是否使用 AI，提交时必填')
     parser.add_argument('--archive-dir', default=UPLOADED_DIR, help='归档目录（默认 uploaded）')
     parser.add_argument('--apply', action='store_true', help='向番茄提交替换')
+    parser.add_argument('--visible', action='store_true', help='调试用：临时使用可见浏览器（默认无头）')
     parser.add_argument('files', metavar='TXT', nargs='+', help='一份或多份修订稿')
     args = parser.parse_args(argv)
 
@@ -562,7 +567,7 @@ def main(argv=None):
         state_file, book_title, revisions, args.archive_dir, '是' if args.ai == 'yes' else '否',
         log=lambda message, color=None: print(message, flush=True),
         progress=lambda done, total: print(f'已处理 {done}/{total} 章', flush=True),
-        account_id=args.account,
+        account_id=args.account, headless_publish=not args.visible,
     )
     skipped = result.get('skipped') or []
     if skipped:

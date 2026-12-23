@@ -6,12 +6,16 @@ import re
 import shutil
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
-from playwright.sync_api import TimeoutError as PlaywrightTimeout, sync_playwright
+from playwright.sync_api import (
+    Error as PlaywrightError,
+    TimeoutError as PlaywrightTimeout,
+    sync_playwright,
+)
 
-from auto_login import BrowserLaunchError, _check_state_alive, _launch_browser
+from auto_login import BrowserLaunchError, _launch_browser, probe_login_state
 from progress_lib import CHAPTER_TAG, MARKER, cn_to_int, read_text_lenient
 
 _FILENAME_HEADING = re.compile(CHAPTER_TAG)
@@ -120,33 +124,89 @@ def _find_chapter_row(page, chapter_num, log=None):
     return None
 
 
-def _confirm_publish(page, button):
-    """只有收到本次点击之后新出现的成功提示才返回。"""
+class PublishSubmissionUncertain(RuntimeError):
+    """确认发布按钮的点击已发起或可能已到达平台，但没有确定回执。
+
+    这类异常禁止任何自动重试、章节归档或成功计数；只能由人工回到后台核实。
+    """
+
+
+def _confirm_publish(page, button, before_click=None):
+    """只有收到本次点击之后新出现的成功提示才返回。
+
+    before_click 在即将调用 button.click 时同步触发，供调用方立即标记“可能已提交”，
+    即使点击调用自身抛错或后续任何异常，也绝不能进入自动重试。
+    点击前的旧提示/旧状态检查失败不触发该标记，且不会转换成可重试故障。
+    """
     success = page.locator(_PUBLISH_NOTICE).filter(has_text=_PUBLISH_SUCCESS).first
-    success.wait_for(state="hidden", timeout=5000)
-    button.click(timeout=8000)
+    try:
+        success.wait_for(state="hidden", timeout=5000)
+    except Exception as exc:
+        raise RuntimeError(
+            "页面仍有旧的发布成功提示或无法读取旧提示，尚未点击确认提交；"
+            "本章暂停、未提交、未归档，请人工核对页面后再运行"
+        ) from exc
+
+    if before_click is not None:
+        before_click()
+    try:
+        button.click(timeout=8000)
+    except Exception as exc:
+        raise PublishSubmissionUncertain(
+            "点击【确认发布】时发生异常，平台可能已经收到提交请求；"
+            "已停止本书且绝不会自动重发，请在作家后台人工核实本章真实状态"
+        ) from exc
+
     try:
         success.wait_for(state="visible", timeout=15000)
-    except PlaywrightTimeout as exc:
-        raise RuntimeError("未收到明确的发布成功提示，请在作家后台核实本章状态") from exc
+    except Exception as exc:
+        raise PublishSubmissionUncertain(
+            "已点击【确认发布】，但等待平台明确回执超时或异常；平台可能已受理，"
+            "已停止本书且绝不会自动重发或归档，请在作家后台人工核实本章真实状态"
+        ) from exc
+
+
+def _submission_failure_summary(submission):
+    """确认提交阶段（started）之后异常时的分档文案；三档都绝不自动重发。
+
+    入参 submission 是 publish_book 里按章维护的 {"started","clicked","confirmed"} 状态，
+    只能单调推进（started→clicked→confirmed）。本函数按当前回执确定度分三档：
+      confirmed > 平台已明确确认本次提交，归档/收尾才异常 → 绝不重发、不计成功、请补归档
+      clicked   > 已点击确认发布但回执未知 → 平台可能已受理，立即人工核实
+      （其余）  > 确认阶段异常、可能尚未点击 → 防重复提交，停止本书
+    """
+    if submission["confirmed"]:
+        return ("平台已明确确认本次提交，但成功后的归档/收尾异常；本章绝不重发，"
+                "本次不计成功、未归档，请人工核对后补归档")
+    if submission["clicked"]:
+        return ("已发起【确认发布】按钮点击但回执未知，平台可能已受理；本章绝不自动重发、"
+                "未归档、不计成功，请立即到作家后台人工核实是否已发布/已定时")
+    return ("确认发布阶段发生异常，可能尚未点击或提交请求未发出；为防重复提交，"
+            "已停止本书不自动重试，本章未归档、不计成功，请人工核对页面")
 
 
 # 瞬时故障特征：以下情况“过几秒重跑即可安全恢复”——重跑时后台会先核对章节状态
 # （已有提交记录 → 直接归档；已存草稿 → 接管草稿重新提交），不会重复发布。
 # 完整性故障（多个候选行、翻页异常、内容核对不符、归档冲突等）一律不重试，需人工处理。
+# 注意：不包含任何“确认发布点击之后”的提示，提交后的未知状态由局部 submit_started 阻断。
 _TRANSIENT_HINTS = (
     "章节管理表格加载超时",
     "无法定位唯一的发布确认按钮",
-    "未收到明确的发布成功提示",
     "已请求保存草稿",
     "章节管理入口重新点击失败",
     "无法定位唯一的【新建章节】入口",
     "Cannot navigate",  # 跳转失败（如平台链接畸形）→ 5 秒后整章重跑
+    # 定时发布在【确认发布】之前设置/核对失败：尚未点击提交，重跑整章安全（不会自动重发）。
+    # 给一次安全重试，避免一章的定时设置抖动就停住整本书（用户投诉的“卡住”）。
+    "定时发布设置未通过验证",
+    "无法确认定时发布已关闭",
 )
 
 
 def _is_transient_failure(exc):
-    """判断处理章节的异常是否可自动重试（平台加载慢 / 元素动画 / 弹窗未出现等）。"""
+    """仅按异常特征判断确认提交前是否可重试；调用方必须另查提交阶段标记。"""
+    if isinstance(exc, PublishSubmissionUncertain):
+        return False
     if isinstance(exc, PlaywrightTimeout):
         return True
     return any(hint in str(exc) for hint in _TRANSIENT_HINTS)
@@ -186,69 +246,353 @@ def make_volume_dir(book_name, volume_num, archive_root=UPLOADED_DIR):
     return volume_dir, volume_name
 
 
-def _apply_scheduled_publish(page, time_str="10:00", log=print, enable=True):
-    """设置或清除平台侧【定时发布】开关，回读开关与输入框确认设置已生效。
+# 定时发布：只在“确认发布”点击之前执行。短超时 + 总预算 + 最多 3 次有界尝试，
+# 每次重新定位控件、重新计算“明天”，最终必须双读开关和字段都一致才返回 True。
+_SCHEDULE_MAX_ATTEMPTS = 3
+_SCHEDULE_BUDGET_SECONDS = 20.0
+_SCHEDULE_LOCATE_TIMEOUT_MS = 1500
+_SCHEDULE_WRITE_TIMEOUT_MS = 1800
+_SCHEDULE_POLL_INTERVAL_SECONDS = 0.12
+_SCHEDULE_STABLE_GAP_SECONDS = 0.2
+_SCHEDULE_NATIVE_VALUE_JS = """(el, value) => {
+    el.focus();
+    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) setter.call(el, value); else el.value = value;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.dispatchEvent(new Event('blur', { bubbles: true }));
+}"""
 
-    enable=True  ：打开开关并填入明天的 time_str（须为 HH:MM）；
-    enable=False ：开关开着则关掉（立即发布）；找不到开关视为本就已关，直接通过
-                   （没有定时控件的平台版本默认就是立即发布）。"""
-    match = re.fullmatch(r"([01]?[0-9]|2[0-3]):([0-5][0-9])", time_str)
+
+def _schedule_timeout(deadline, preferred_ms):
+    """给单次 Playwright 操作分配不超过本次总预算的毫秒超时。"""
+    remaining_ms = int((deadline - time.monotonic()) * 1000)
+    if remaining_ms < 100:
+        raise RuntimeError("定时发布时间设置超出等待预算")
+    return min(preferred_ms, remaining_ms)
+
+
+def _schedule_normalize_date(raw):
+    match = re.fullmatch(r"\s*(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?\s*", str(raw))
+    if not match:
+        return None
+    try:
+        return datetime.date(int(match[1]), int(match[2]), int(match[3])).isoformat()
+    except ValueError:
+        return None
+
+
+def _schedule_normalize_time(raw, allow_empty_seconds=True):
+    match = re.fullmatch(r"\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*", str(raw))
+    if not match or not allow_empty_seconds:
+        return None
+    hour, minute, second = int(match[1]), int(match[2]), match[3]
+    if hour > 23 or minute > 59 or (second is not None and int(second) != 0):
+        return None
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _schedule_value_matches(raw, expected, kind, allow_empty_seconds=True):
+    """按真实回读值判断，不把空值、占位符、错误日期或只填了一半当成成功。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    if kind == "date":
+        return _schedule_normalize_date(raw) == expected
+    if kind == "time":
+        return _schedule_normalize_time(raw, allow_empty_seconds) == expected
+    if kind == "combined":
+        # 日期与时间同框：2026-12-20 10:00 / 2026-12-20T10:00:00。
+        expected_date, expected_time = expected
+        text = raw.strip()
+        for split in (text.find(" "), text.find("T"), text.find("t")):
+            if split <= 0:
+                continue
+            date_part, time_part = text[:split], text[split + 1:].strip()
+            if (_schedule_normalize_date(date_part) == expected_date
+                    and _schedule_normalize_time(time_part, allow_empty_seconds) == expected_time):
+                return True
+        return False
+    return False
+
+
+def _schedule_is_visible(locator):
+    try:
+        return locator.count() > 0 and bool(locator.is_visible())
+    except PlaywrightError:
+        return False
+
+
+def _locate_schedule_switch(scope):
+    """唯一定位定时开关：优先 role=switch，兼容原生 checkbox；无控件返回 None。
+
+    返回多个候选时抛错，绝不随意挑第一个；调用方仅在确实无控件且 enable=False
+    时才允许按立即发布继续。
+    """
+    anchor = scope.get_by_text("定时发布", exact=True)
+    container = anchor.locator("xpath=ancestor::*[position()<=4]")
+    for locator in (container.get_by_role("switch"), container.locator('input[type="checkbox"]')):
+        count = locator.count()
+        if count > 1:
+            raise RuntimeError(f"定时开关候选不唯一（找到 {count} 个）")
+        if count == 1:
+            switch = locator.first
+            if not switch.is_visible():
+                raise RuntimeError("定时开关控件不可见")
+            return switch
+    return None
+
+
+def _read_schedule_switch(switch, deadline):
+    """实读开关：aria-checked 缺失/非法时改读 checked，读不到返回 None（不等于关闭）。"""
+    try:
+        aria = switch.get_attribute(
+            "aria-checked", timeout=_schedule_timeout(deadline, _SCHEDULE_LOCATE_TIMEOUT_MS))
+        if isinstance(aria, str) and aria.strip().lower() in {"true", "false"}:
+            return aria.strip().lower() == "true"
+    except PlaywrightError:
+        pass
+    try:
+        checked = switch.evaluate(
+            "el => typeof el.checked === 'boolean' ? el.checked : null",
+            timeout=_schedule_timeout(deadline, _SCHEDULE_LOCATE_TIMEOUT_MS))
+        if isinstance(checked, bool):
+            return checked
+    except PlaywrightError:
+        pass
+    try:
+        checked = switch.is_checked(
+            timeout=_schedule_timeout(deadline, _SCHEDULE_LOCATE_TIMEOUT_MS))
+        if isinstance(checked, bool):
+            return checked
+    except PlaywrightError:
+        pass
+    return None
+
+
+def _wait_schedule_switch(switch, expected, deadline):
+    """点击后有限轮询实读，允许前端受控组件在一个渲染周期内更新。"""
+    for poll in range(4):
+        if _read_schedule_switch(switch, deadline) is expected:
+            return True
+        if poll < 3:
+            time.sleep(_SCHEDULE_POLL_INTERVAL_SECONDS)
+    return False
+
+
+def _locate_schedule_fields(scope, deadline):
+    """返回 (kind, fields)。合并日期时间优先，否则需要独立的日期和时刻。"""
+    combined = scope.locator(
+        'input[placeholder*="日期时间"]:visible, input[type="datetime-local"]:visible').first
+    date_field = scope.locator(
+        'input[placeholder*="日期"]:not([placeholder*="日期时间"]):visible, input[type="date"]:visible').first
+    time_field = scope.locator(
+        'input[placeholder*="时间"]:not([placeholder*="日期时间"]):visible, input[type="time"]:visible').first
+    while True:
+        if _schedule_is_visible(combined):
+            return "combined", [combined]
+        if _schedule_is_visible(date_field) and _schedule_is_visible(time_field):
+            return "separate", [date_field, time_field]
+        if time.monotonic() >= deadline:
+            raise RuntimeError("未找到可见且完整的日期、时间输入框")
+        time.sleep(_SCHEDULE_POLL_INTERVAL_SECONDS)
+
+
+def _commit_schedule_field(field, deadline):
+    """尝试用 Enter / Tab / blur 让日期时间控件提交并收起浮层。"""
+    for key in ("Enter", "Tab"):
+        try:
+            field.press(key, timeout=_schedule_timeout(deadline, _SCHEDULE_LOCATE_TIMEOUT_MS))
+        except PlaywrightError:
+            pass
+    try:
+        field.evaluate("el => { if (typeof el.blur === 'function') el.blur(); }",
+                       timeout=_schedule_timeout(deadline, _SCHEDULE_LOCATE_TIMEOUT_MS))
+    except PlaywrightError:
+        pass
+
+
+def _read_schedule_field(field, deadline):
+    return field.input_value(timeout=_schedule_timeout(deadline, _SCHEDULE_LOCATE_TIMEOUT_MS))
+
+
+def _write_schedule_field(field, value, kind, expected, deadline):
+    """填写一个字段并尝试提交；fill 无效时用原生 setter + input/change 有限补偿。"""
+    fill_error = None
+    try:
+        field.fill(value, timeout=_schedule_timeout(deadline, _SCHEDULE_WRITE_TIMEOUT_MS))
+    except Exception as exc:
+        fill_error = exc
+    _commit_schedule_field(field, deadline)
+    try:
+        fill_matches = _schedule_value_matches(_read_schedule_field(field, deadline), expected, kind)
+    except Exception:
+        fill_matches = False
+    if fill_matches:
+        return
+
+    # 部分日期组件不响应 fill 或格式化回显不同：仅在本轮做一次原生 value 注入，
+    # 最终仍以真实 input_value 双读为准，注入本身从不视为成功。
+    try:
+        field.focus(timeout=_schedule_timeout(deadline, _SCHEDULE_LOCATE_TIMEOUT_MS))
+        field.evaluate(_SCHEDULE_NATIVE_VALUE_JS, value,
+                       timeout=_schedule_timeout(deadline, _SCHEDULE_WRITE_TIMEOUT_MS))
+        _commit_schedule_field(field, deadline)
+    except Exception as exc:
+        if fill_error is not None:
+            raise RuntimeError("无法写入定时日期/时间输入框") from fill_error
+        raise RuntimeError("原生输入补偿未能提交日期/时间") from exc
+
+
+def _pick_schedule_date(date_field, target_date, deadline):
+    """部分只读/自定义日期框不响应键入：打开日期浮层点选目标日期并实读确认。"""
+    try:
+        date_field.click(timeout=_schedule_timeout(deadline, _SCHEDULE_LOCATE_TIMEOUT_MS))
+        page = date_field.page
+        cell = page.locator(
+            f"td[title='{target_date}'], .arco-picker-cell[title='{target_date}'], "
+            f"[data-date='{target_date}']").first
+        cell.wait_for(state="visible", timeout=_schedule_timeout(deadline, _SCHEDULE_LOCATE_TIMEOUT_MS))
+        cell.click(timeout=_schedule_timeout(deadline, _SCHEDULE_WRITE_TIMEOUT_MS))
+        _commit_schedule_field(date_field, deadline)
+        return _schedule_value_matches(_read_schedule_field(date_field, deadline), target_date, "date")
+    except Exception:
+        return False
+
+
+def _schedule_snapshot_matches(switch, kind, fields, enable, expected, deadline):
+    """读取一次开关 + 全部时间字段，任一异常/未知都视为未通过。"""
+    try:
+        if _read_schedule_switch(switch, deadline) is not enable:
+            return False
+        if not enable:
+            return True
+        values = [_read_schedule_field(field, deadline) for field in fields]
+    except Exception:
+        return False
+    if kind == "combined":
+        return _schedule_value_matches(values[0], expected, "combined")
+    expected_date, expected_time = expected
+    return (_schedule_value_matches(values[0], expected_date, "date")
+            and _schedule_value_matches(values[1], expected_time, "time"))
+
+
+def _stable_schedule_snapshot(switch, kind, fields, enable, expected, deadline):
+    """同一轮填写后间隔双读；失焦、重渲染或回读异常导致任一不一致都不算成功。"""
+    if not _schedule_snapshot_matches(switch, kind, fields, enable, expected, deadline):
+        return False
+    time.sleep(_SCHEDULE_STABLE_GAP_SECONDS)
+    return _schedule_snapshot_matches(switch, kind, fields, enable, expected, deadline)
+
+
+def _try_configure_schedule(scope, time_str, enable, log, deadline):
+    """一轮设置：定位开关→实读状态→必要时点击并回读→填写并稳定双读。"""
+    target_date = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+    switch = _locate_schedule_switch(scope)
+    if switch is None:
+        if enable:
+            raise RuntimeError("无法找到唯一的定时开关")
+        log("[定时发布] 未找到定时控件，按立即发布处理")
+        return target_date
+
+    state = _read_schedule_switch(switch, deadline)
+    if state is None:
+        raise RuntimeError("无法读取定时开关的 aria-checked / checked 状态")
+    if state is not enable:
+        switch.click(timeout=_schedule_timeout(deadline, _SCHEDULE_WRITE_TIMEOUT_MS))
+        if not _wait_schedule_switch(switch, enable, deadline):
+            raise RuntimeError(f"点击后回读定时开关不是 {'开启' if enable else '关闭'}")
+
+    if not enable:
+        # 不用单次旧属性判断关闭：间隔双读 aria-checked/checked 必须稳定为 false。
+        if not _stable_schedule_snapshot(switch, "separate", [], False, (target_date, time_str), deadline):
+            raise RuntimeError("无法稳定确认定时开关已关闭")
+        return target_date
+
+    # 开关开启可能触发异步渲染；给字段一个受总预算约束的出现窗口。
+    kind, fields = _locate_schedule_fields(scope, deadline)
+    expected = (target_date, time_str)
+    last_problem = None
+    # 日期控件提交时可能清空时刻，或失焦重渲染丢值：同一轮最多重新填写一次，
+    # 填完后必须开关+字段一起稳定双读通过。仍失败则交给外层重新定位、有限重试。
+    for repair in range(2):
+        try:
+            if kind == "combined":
+                _write_schedule_field(fields[0], f"{target_date} {time_str}", "combined", expected, deadline)
+            else:
+                # 先日期后时刻（有些 picker 选定日期会清空/覆盖时刻），最后重新写时刻。
+                try:
+                    _write_schedule_field(fields[0], target_date, "date", target_date, deadline)
+                except Exception:
+                    # 键入失败/日期框只读时才用浮层点选；点选后仍由下面的稳定双读裁决。
+                    if not _pick_schedule_date(fields[0], target_date, deadline):
+                        raise
+                _write_schedule_field(fields[1], time_str, "time", time_str, deadline)
+            if _stable_schedule_snapshot(switch, kind, fields, True, expected, deadline):
+                return target_date
+            try:
+                raw = [_read_schedule_field(field, deadline) for field in fields]
+                last_problem = f"实读值 {raw!r} 与目标不一致"
+            except Exception as exc:
+                last_problem = f"回读异常（{type(exc).__name__}）"
+            # 日期 picker 可能在填写时刻前异步清空时刻：本轮只对丢失的字段/整套做一次重填。
+            if repair == 0:
+                if kind == "separate":
+                    try:
+                        date_ok = _schedule_value_matches(
+                            _read_schedule_field(fields[0], deadline), target_date, "date")
+                    except Exception:
+                        date_ok = False
+                    if date_ok:
+                        # 最终重填时刻，再进入稳定双读。
+                        _write_schedule_field(fields[1], time_str, "time", time_str, deadline)
+                        if _stable_schedule_snapshot(switch, kind, fields, True, expected, deadline):
+                            return target_date
+        except Exception as exc:
+            last_problem = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+    raise RuntimeError(last_problem or "定时发布时间或开关未通过稳定双读")
+
+
+def _apply_scheduled_publish(page, time_str="10:00", log=print, enable=True):
+    """设置或清除平台侧【定时发布】，只在确认提交前调用。
+
+    enable=True ：打开定时开关，逐章实读明天的 time_str（HH:MM），失焦/重渲染后
+                  重新定位，有限重试，最终开关与日期/时间同时稳定双读通过才算成功；
+    enable=False：有开关时必须实读关闭；只有确实没有任何定时控件才按立即发布继续。
+    返回 False 时调用方必须暂停本章，此时尚未点击【确认发布】。
+    """
+    match = re.fullmatch(r"([01]?[0-9]|2[0-3]):([0-5][0-9])", str(time_str or ""))
     if not match:
         log(f"[定时发布] 无效的时间 {time_str}，请使用 HH:MM")
         return False
     time_str = f"{int(match[1]):02d}:{match[2]}"
+    deadline = time.monotonic() + _SCHEDULE_BUDGET_SECONDS
+    last_reason = "未能完成设置"
     target_date = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
-    switch = page.get_by_text("定时发布", exact=True).locator(
-        "xpath=ancestor::*[position()<=4]"
-    ).get_by_role("switch")
-    if switch.count() != 1:
-        if not enable:
-            log("[定时发布] 未找到定时控件，按立即发布处理")
-            return True
-        log("[定时发布] 无法找到唯一的定时开关")
-        return False
-
-    def set_field(field, value):
-        field.wait_for(state="visible", timeout=2000)
-        field.fill(value, timeout=2000)
-        field.press("Enter", timeout=2000)
-
-    try:
-        checked = switch.get_attribute("aria-checked", timeout=2000) == "true"
-        if checked != enable:
-            switch.click(timeout=2000)
-        confirmed = switch.get_attribute("aria-checked", timeout=2000) == str(enable).lower()
-        if enable and confirmed:
-            combined = page.locator('input[placeholder*="日期时间"]:visible').first
-            date_field = page.locator('input[placeholder*="日期"]:visible').first
-            time_field = page.locator('input[placeholder*="时间"]:visible').first
-            date_field.wait_for(state="visible", timeout=2000)
-            if combined.is_visible():
-                set_field(combined, f"{target_date} {time_str}")
-                fields = [(combined, rf"{re.escape(target_date)}[ T]{time_str}(?::00)?")]
+    for attempt in range(1, _SCHEDULE_MAX_ATTEMPTS + 1):
+        # 每轮（包括跨过午夜的下一轮）重新取“明天”，不复用首次计算的截止日期。
+        target_date = (datetime.date.today() + datetime.timedelta(days=1)).isoformat()
+        try:
+            target_date = _try_configure_schedule(page, time_str, enable, log, deadline)
+            if enable:
+                log(f"[定时发布] 已核对发布时间：{target_date} {time_str}")
             else:
-                try:
-                    set_field(date_field, target_date)
-                except PlaywrightTimeout:
-                    date_field.click(timeout=2000)
-                    page.locator(f"td[title='{target_date}'], .arco-picker-cell[title='{target_date}']").first.click(timeout=2000)
-                set_field(time_field, time_str)
-                fields = [(date_field, re.escape(target_date)), (time_field, rf"{time_str}(?::00)?")]
-            confirmed = all(re.fullmatch(pattern, field.input_value(timeout=2000).strip())
-                           for field, pattern in fields)
-    except PlaywrightTimeout:
-        confirmed = False
-    if confirmed:
-        if enable:
-            log(f"[定时发布] 已核对发布时间：{target_date} {time_str}")
-        else:
-            log("[定时发布] 开关已关闭，将立即发布")
+                log("[定时发布] 开关已关闭，将立即发布")
+            return True
+        except Exception as exc:
+            last_reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+            if attempt < _SCHEDULE_MAX_ATTEMPTS and time.monotonic() < deadline:
+                log(f"[定时发布] 第{attempt}次设置/核对未通过（{last_reason}），重新定位后重试…")
+                time.sleep(min(0.35, max(0.0, deadline - time.monotonic())))
+                continue
+            break
+    if enable:
+        log(f"[定时发布] 无法核对发布时间 {target_date} {time_str}（{last_reason}）；"
+            "尚未点击确认提交，本章未提交、未归档、不计成功")
     else:
-        if enable:
-            log(f"[定时发布] 无法核对发布时间 {target_date} {time_str}，本章暂停")
-        else:
-            log("[定时发布] 无法确认定时开关已关闭，本章暂停")
-    return confirmed
+        log(f"[定时发布] 无法确认定时开关已关闭（{last_reason}）；"
+            "尚未点击确认提交，本章未提交、未归档、不计成功")
+    return False
 
 
 def normalize_content(content):
@@ -794,9 +1138,14 @@ def _select_volume(page, number, log):
 
 def publish_book(state_file, book_name_filter, txt_files, volume_dir, volume_num=None,
                  interactive=True, book_title=None, scheduled=False, schedule_time="10:00",
-                 keep_format=False, account_id=None, *, log=print, progress=None, on_issue=None,
-                 on_archived=None):
-    """按顺序发布单章文件，确认平台状态并完成归档后才更新进度。"""
+                 keep_format=False, account_id=None, *, headless_publish=True,
+                 log=print, progress=None, on_issue=None, on_archived=None):
+    """按顺序发布单章文件，确认平台状态并完成归档后才更新进度。
+
+    headless_publish=True 为无人值守无头发文；调用方（GUI/账号批处理）可因登录态
+    可见复核需要而显式为 False。旧终端交互入口默认仍传 headless_publish=False。
+    点击确认发布之后的任何异常都会停止本书，不自动重发、归档或计成功。
+    """
     if not txt_files:
         log(f"[{book_name_filter}] 没有待发章节")
         return 0
@@ -813,8 +1162,8 @@ def publish_book(state_file, book_name_filter, txt_files, volume_dir, volume_num
     if progress:
         progress(0, len(txt_files))
 
-    with sync_playwright() as p:
-        browser = _launch_browser(p, account_id)
+    with sync_playwright() as p, closing(
+            _launch_browser(p, account_id, headless=headless_publish)) as browser:
         context = browser.new_context(storage_state=state_file)
         page = context.new_page()
 
@@ -846,6 +1195,9 @@ def publish_book(state_file, book_name_filter, txt_files, volume_dir, volume_num
             prior_pages = set(context.pages)
             stop_book = False
             attempt = 0
+            # 提交阶段与重试边界：started=进入确认发布阶段；clicked=即将调用按钮 click；
+            # confirmed=已收到本次点击后的成功提示。三者均不允许任何自动重试。
+            submission = {"started": False, "clicked": False, "confirmed": False}
             while not stop_book:
                 # 清掉上一轮尝试（或上一章）残留的标签页（保留主标签页与章节管理标签页），
                 # 保证“新标签页”判定始终干净
@@ -1024,12 +1376,18 @@ def publish_book(state_file, book_name_filter, txt_files, volume_dir, volume_num
                             # 定时发布必须按用户意图显式设置（要定时→打开并核对明天时刻；
                             # 要立即→确认开关已关），不再依赖"AI 问题可见"才执行；
                             # 面板选择器落空时退回全页找开关
+                            submission = {"started": False, "clicked": False, "confirmed": False}
                             scope = panel if panel.count() else editor_page
                             if not _apply_scheduled_publish(scope, time_str, log=log, enable=scheduled):
                                 raise RuntimeError(
-                                    "定时发布设置未通过验证" if scheduled
-                                    else "无法确认定时发布已关闭")
-                            _confirm_publish(editor_page, publish_btn)
+                                    "定时发布设置未通过验证，尚未点击确认提交；本章未提交、未归档、不计成功"
+                                    if scheduled else
+                                    "无法确认定时发布已关闭，尚未点击确认提交；本章未提交、未归档、不计成功")
+                            submission["started"] = True
+                            _confirm_publish(
+                                editor_page, publish_btn,
+                                before_click=lambda: submission.__setitem__("clicked", True))
+                            submission["confirmed"] = True
                             log(f" -> 平台已确认提交第{chapter_num}章")
                         else:
                             save_visible = [b for b in editor_page.get_by_text("存草稿", exact=True).all() if b.is_visible()]
@@ -1055,7 +1413,17 @@ def publish_book(state_file, book_name_filter, txt_files, volume_dir, volume_num
                             opened_page.close()
                     break  # 本章成功 → 处理下一章
                 except Exception as exc:
-                    # 瞬时故障（平台加载慢/元素动画/弹窗未出现）先自动重试一次；
+                    # 第一道保险：只要进入确认提交阶段，无论异常类型/提示词是什么，
+                    # 都绝不重试。点击后回执未知可能平台已受理，必须人工核实。
+                    if submission["started"]:
+                        summary = _submission_failure_summary(submission)
+                        message = f"处理 {filename} 时暂停：{summary}。详情：{exc}"
+                        log(message)
+                        if on_issue:
+                            on_issue(message)
+                        stop_book = True
+                        break
+                    # 第二道保险：仅提交阶段之前、且确实属于瞬时故障时最多重试一次；
                     # 完整性故障（多候选行、翻页异常、核对不符等）不重试，需人工处理。
                     if attempt == 0 and _is_transient_failure(exc):
                         attempt += 1
@@ -1077,7 +1445,6 @@ def publish_book(state_file, book_name_filter, txt_files, volume_dir, volume_num
         log(f"[{book_name_filter}] 本次确认并归档 {success_count}/{len(txt_files)} 章")
         if interactive:
             input("按回车关闭浏览器 >>> ")
-        browser.close()
 
     return success_count
 
@@ -1085,8 +1452,11 @@ def publish_book(state_file, book_name_filter, txt_files, volume_dir, volume_num
 def publish_book_ledgered(state_file, book_name_filter, book_dir, count=1, volume_dir=None,
                           volume_num=None, interactive=False, book_title=None, scheduled=False,
                           schedule_time="10:00", export_backup=True, keep_format=False, account_id=None,
-                          *, log=print, progress=None, on_issue=None):
-    """发布多章存稿，每次确认并完成归档后立即更新这本书的账本。"""
+                          *, headless_publish=True, log=print, progress=None, on_issue=None):
+    """发布多章存稿，每次确认并完成归档后立即更新这本书的账本。
+
+    headless_publish 默认开启并透传给 publish_book；旧可见流程可显式传 False。
+    """
     from progress_lib import WORK_DIR_NAME, build_chapter_index, load_progress, materialize_chapters, save_progress
 
     if not os.path.isfile(state_file):
@@ -1131,8 +1501,8 @@ def publish_book_ledgered(state_file, book_name_filter, book_dir, count=1, volum
             state_file, book_name_filter, list(number_by_file), archive_dir,
             volume_num=volume_num, interactive=interactive, book_title=book_title,
             scheduled=scheduled, schedule_time=schedule_time, keep_format=keep_format,
-            account_id=account_id, log=log, progress=progress, on_issue=on_issue,
-            on_archived=record_archived,
+            account_id=account_id, headless_publish=headless_publish,
+            log=log, progress=progress, on_issue=on_issue, on_archived=record_archived,
         )
 
 
@@ -1304,19 +1674,21 @@ def run_interactive():
         publish_from_directory(
             STATE_FILE, book_name_filter, book_chapter_dir, volume_dir, count=publish_count,
             volume_num=volume_num, interactive=True, scheduled=scheduled,
-            schedule_time=schedule_time, keep_format=keep_format,
+            schedule_time=schedule_time, keep_format=keep_format, headless_publish=False,
         )
     except (OSError, ValueError) as exc:
         print(f"发文暂停：{exc}")
 
 
-def publish_account(account, count=1, volume_num=None, book_filter=None, interactive=False, scheduled=True, schedule_time="10:00", export_backup=True, keep_format=False):
+def publish_account(account, count=1, volume_num=None, book_filter=None, interactive=False, scheduled=True, schedule_time="10:00", export_backup=True, keep_format=False, headless_publish=True):
     """
     单账号多书模式：用同一账号的登录态，依次发布该账号名下的所有书。
     每本书各发最早 count 章（默认 1 章 = 每天每本书各更一章），每本书独立会话、独立归档，
     某本书失败不影响后面其他书。
     book_filter 非空时只发布该账号名下指定的那本书。
     scheduled=True 时启用平台侧定时发布（默认明天 schedule_time）。
+    发布前用共享三态体检（默认无头）：alive 后按 effective_headless 逐书执行，若无头
+    未确认而由可见复核确认 alive，则本次账号任务改用可见模式；expired/unknown 分开报告。
     返回该账号本次成功发布的章节总数。
     """
     from auto_login import book_title_for, books_for, state_file_for
@@ -1333,22 +1705,32 @@ def publish_account(account, count=1, volume_num=None, book_filter=None, interac
         print(f"{'=' * 50}\n")
         return 0
 
-    # 发书前体检登录态：已失效就整账号跳过，避免逐本书启动浏览器反复失败
+    # 发书前共享三态体检：默认无头；未确认时由 probe 自动可见复核一次。
+    # 过期/技术未知/浏览器启动失败分别报告，任何非 alive 都整账号跳过、绝不试发。
+    print(f"  [{acct_id}] 正在体检登录态（{'优先无头' if headless_publish else '可见'}）…")
     try:
-        with sync_playwright() as p:
-            browser = _launch_browser(p, acct_id)
-            ctx = browser.new_context(storage_state=sf)
-            alive = _check_state_alive(ctx, ctx.new_page())
-            browser.close()
+        probe = probe_login_state(acct_id, state_file=sf, log=print,
+                                  headless=bool(headless_publish))
     except BrowserLaunchError as exc:
         print(f"  [浏览器启动失败] {exc}")
         print(f"{'=' * 50}\n")
         return 0
-    if not alive:
-        print(f"  登录态 {sf} 已失效（被踢回登录页），跳过该账号")
-        print(f"  请先运行：python auto_login.py {acct_id}  重新登录")
+    except Exception as exc:
+        print(f"  [登录态未确认] 体检过程异常（{type(exc).__name__}）：{exc}，跳过该账号、不发布")
         print(f"{'=' * 50}\n")
         return 0
+    if probe.status != "alive":
+        if probe.status == "expired":
+            print(f"  [登录态已过期] {sf}：{probe.reason}；跳过该账号，不发布")
+            print(f"  请先运行：python auto_login.py {acct_id}  重新登录")
+        elif probe.code in {"launch_failed", "visible_launch_failed"}:
+            print(f"  [浏览器启动失败] 无法完成登录体检：{probe.reason}；跳过该账号、不发布")
+        else:
+            print(f"  [登录态未确认] {sf}：{probe.reason}；无法确认是否有效（不判定过期），跳过该账号、不发布")
+        print(f"{'=' * 50}\n")
+        return 0
+    effective_headless = bool(headless_publish) and not probe.used_visible
+    print(f"  [{acct_id}] 登录态体检通过，后续发文使用{'无头' if effective_headless else '可见'}模式（逐章定时发布前实读核对）")
 
     books = books_for(account)
     if book_filter:
@@ -1377,13 +1759,14 @@ def publish_account(account, count=1, volume_num=None, book_filter=None, interac
                 sf, book, sub_path, volume_dir, count=count, volume_num=volume_num,
                 export_backup=export_backup, book_title=title, interactive=interactive,
                 scheduled=scheduled, schedule_time=schedule_time, keep_format=keep_format,
-                account_id=acct_id,
+                account_id=acct_id, headless_publish=effective_headless,
             )
         except (OSError, ValueError) as exc:
             print(f"  [{book}] 发文暂停：{exc}")
             continue
 
         total_success += n
+        print(f"  [{book}] 成功发布 {n} 章")
 
     print(f"\n{'=' * 50}")
     print(f"账号 [{acct_id}] 结束：本次共成功发布 {total_success} 章")
@@ -1501,7 +1884,8 @@ def run_accounts(args):
         try:
             publish_account(acct, count=count, volume_num=args.volume, book_filter=args.book,
                             interactive=False, scheduled=scheduled, schedule_time=schedule_time,
-                            export_backup=export_backup, keep_format=getattr(args, "keep_format", False))
+                            export_backup=export_backup, keep_format=getattr(args, "keep_format", False),
+                            headless_publish=not getattr(args, "visible", False))
         except BrowserLaunchError as exc:
             print(f"  [浏览器启动失败] {exc}")
 
@@ -1533,6 +1917,8 @@ def main():
     parser.add_argument("--reset-to", type=_positive_int, help="只对齐账本，把存稿里小于或等于该章号的章节记为已发布")
     parser.add_argument("--no-backup", action="store_true", help="账本模式下只记录进度，保留合并存稿，无需单章留底")
     parser.add_argument("--keep-format", action="store_true", help="保留原稿空行与缩进")
+    parser.add_argument("--visible", action="store_true",
+                        help="调试用：账号/全部账号无人值守流程临时使用可见浏览器（默认无头；GUI 可独立配置）")
     args = parser.parse_args()
     if args.at and not re.fullmatch(r"([01]?[0-9]|2[0-3]):[0-5][0-9]", args.at):
         parser.error("--at 必须为有效的 HH:MM 时间")
@@ -1540,7 +1926,7 @@ def main():
         run_accounts(args)
         return
     if any((args.book, args.count != 1, args.volume, args.now, args.at, args.reset_to,
-            args.no_backup, args.keep_format)):
+            args.no_backup, args.keep_format, args.visible)):
         parser.error("这些参数需要与 --account 或 --all-accounts 一起使用")
     run_interactive()
 

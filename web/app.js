@@ -14,6 +14,8 @@ let currentBooks = [];
 let bulkAccounts = [];
 let isBusy = false;
 let busyMode = null; // 'login' | 'single' | 'bulk' | 'replace'
+let headlessPublish = true;
+let headlessSaveInFlight = false;
 
 /* ============================================================
    主题（深浅双主题，localStorage 持久化）
@@ -196,10 +198,52 @@ const BUSY_LABELS = {
     bulk: '多账号批量发文运行中…',
     replace: '正在处理章节替换…',
 };
+function syncHeadlessControl() {
+    const box = $('headless-publish-check');
+    if (!box) return;
+    box.checked = headlessPublish;
+    box.disabled = isBusy || headlessSaveInFlight;
+}
+
+function setHeadlessSetting(enabled) {
+    const box = $('headless-publish-check');
+    if (!box || isBusy || headlessSaveInFlight) {
+        syncHeadlessControl();
+        return;
+    }
+    const desired = !!enabled;
+    if (desired === headlessPublish) {
+        syncHeadlessControl();
+        return;
+    }
+    headlessSaveInFlight = true;
+    syncHeadlessControl();
+    // 串行处理：保存期间不接受第二次修改；失败时回到后端最后确认的值。
+    Promise.resolve().then(async () => {
+        try {
+            const result = await api().set_headless_publish(desired);
+            if (!result || result.ok !== true || result.headless_publish !== desired) {
+                throw new Error((result && result.error) || '保存无头发文设置失败');
+            }
+            headlessPublish = desired;
+        } catch (e) {
+            window.appendLog(`无头发文设置未保存：${e && e.message ? e.message : e}`, 'text-red-400');
+        } finally {
+            headlessSaveInFlight = false;
+            syncHeadlessControl();
+        }
+    });
+}
+$('headless-publish-check').addEventListener('change', (e) => {
+    setHeadlessSetting(e.target.checked);
+    syncHeadlessControl();
+});
+
 function setBusy(mode) {
     isBusy = true;
     busyMode = mode;
     document.body.classList.add('busy');
+    syncHeadlessControl();
     const all = document.querySelectorAll('.content .btn, .content .icon-btn, .content select, .content input, .content .chip, .topbar .btn, .topbar select, #btn-login');
     all.forEach(el => { el.disabled = true; });
     if (mode === 'login') {
@@ -218,6 +262,7 @@ function setIdle() {
     document.body.classList.remove('busy');
     document.querySelectorAll('.content .btn, .content .icon-btn, .content select, .content input, .content .chip, .topbar .btn, .topbar select, #btn-login')
         .forEach(el => { el.disabled = false; });
+    syncHeadlessControl();
     $('btn-start-label').textContent = '启动全自动发文';
     checkState();
 }
@@ -625,6 +670,7 @@ window.addEventListener('pywebviewready', async function () {
     window.appendLog('>>> UI 框架加载成功，已连接 Python 内核 🚀', 'text-accent-400 font-bold');
     try {
         const config = await api().get_config();
+        headlessPublish = !(config && config.headless_publish === false);
         if (config && config.source_dir) {
             $('source-dir-text').textContent = config.source_dir;
             $('source-dir-text').dataset.configured = '1';
@@ -635,6 +681,7 @@ window.addEventListener('pywebviewready', async function () {
         }
         syncDirRows();
     } catch (e) {}
+    syncHeadlessControl();
     loadAccounts();
     loadAccountStates();
     renderBulkAccounts();
